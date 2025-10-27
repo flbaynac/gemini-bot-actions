@@ -1,0 +1,96 @@
+name: 'Documentar PR con Gemini'
+# En el repositorio central (gemini-bot-actions)
+on:
+  workflow_call:
+    inputs:
+      pr_diff_url:
+        required: true
+        type: string
+      comments_url:
+        required: true
+        type: string
+    secrets:
+      gemini_api_key:
+        required: true
+
+# Permisos necesarios para leer el PR y escribir un comentario
+permissions:
+  pull-requests: read
+  issues: write
+
+jobs:
+  document_with_gemini:
+    # Condición: Solo se ejecuta si...
+    if: |
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@gemini-bot documenta')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 'Llamar a Gemini y Publicar Documentación'
+        env:
+          # Carga los secretos y variables de entorno necesarios
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # URL para obtener el diff del PR
+          PR_DIFF_URL: ${{ github.event.issue.pull_request.diff_url }}
+          # URL para publicar el nuevo comentario
+          COMMENTS_URL: ${{ github.event.issue.comments_url }}
+        run: |
+          # 1. Obtener el diff del PR
+          # Usamos curl con el token de GitHub para autenticarnos
+          echo "Obteniendo diff desde $PR_DIFF_URL..."
+          PR_DIFF=$(curl -s -L \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github.v3.diff" \
+            "$PR_DIFF_URL")
+
+          # Si el diff es muy grande, podría fallar. Truncamos por seguridad.
+          # 100k caracteres suele ser seguro para la mayoría de los modelos.
+          MAX_LENGTH=100000
+          if [ ${#PR_DIFF} -gt $MAX_LENGTH ]; then
+            echo "Diff truncado a $MAX_LENGTH caracteres."
+            PR_DIFF=$(echo "$PR_DIFF" | head -c $MAX_LENGTH)
+          fi
+
+          # 2. Preparar el Prompt para Gemini
+          # Este es el "corazón" de la solicitud. ¡Ajústalo a tu gusto!
+          PROMPT="Eres un desarrollador senior experto en documentación. Basado en el siguiente 'git diff' de un Pull Request, genera un resumen técnico de los cambios. El formato debe ser Markdown e incluir:
+          1. Un resumen de alto nivel del propósito del cambio.
+          2. Una lista (bullet points) de los cambios funcionales más importantes.
+          3. (Si aplica) Cualquier potencial problema, riesgo o sugerencia de mejora.
+          
+          No incluyas un saludo inicial ni una despedida, solo el contenido Markdown."
+
+          # 3. Construir el JSON para la API de Gemini
+          # Usamos 'jq' para escapar de forma segura el diff y el prompt en el JSON
+          JSON_PAYLOAD=$(jq -n \
+            --arg prompt "$PROMPT" \
+            --arg diff "$PR_DIFF" \
+            '{contents: [{parts: [{text: ($prompt + "\n\nGit Diff:\n" + $diff)}]}]}')
+
+          # 4. Llamar a la API de Gemini (usamos el modelo 1.5 Flash por ser rápido)
+          echo "Llamando a la API de Gemini..."
+          API_URL="https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=$GEMINI_API_KEY"
+          
+          GEMINI_RESPONSE_JSON=$(curl -s -X POST "$API_URL" \
+            -H "Content-Type: application/json" \
+            -d "$JSON_PAYLOAD")
+
+          # 5. Extraer el texto de la respuesta de Gemini
+          # La ruta es .candidates[0].content.parts[0].text
+          # Usamos 'jq -r' para obtener el texto crudo (raw)
+          GEMINI_TEXT=$(echo "$GEMINI_RESPONSE_JSON" | jq -r '.candidates[0].content.parts[0].text // "Error: No se pudo generar la documentación."')
+
+          # 6. Preparar el comentario para GitHub
+          # Agregamos un encabezado y escapamos el texto para el JSON de GitHub
+          COMMENT_BODY=$(jq -n --arg body "🤖 **Documentación generada por Gemini:**
+
+          $GEMINI_TEXT" \
+          '{body: $body}')
+
+          # 7. Publicar el comentario de vuelta en el PR
+          echo "Publicando comentario en GitHub..."
+          curl -s -L -X POST "$COMMENTS_URL" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github.v3+json" \
+            -d "$COMMENT_BODY"
